@@ -6,13 +6,11 @@ import com.aistudio.iossideloadbridge.app.anisette.AnisetteHeaders
 import com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.math.BigInteger
-import java.util.concurrent.TimeUnit
 import java.util.Base64 as JavaBase64
 
 private fun base64Encode(bytes: ByteArray): String {
@@ -20,6 +18,17 @@ private fun base64Encode(bytes: ByteArray): String {
         JavaBase64.getEncoder().encodeToString(bytes)
     } catch (_: Throwable) {
         android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+    }
+}
+
+private fun base64Decode(str: String): ByteArray {
+    val cleaned = str.replace("\\s+".toRegex(), "")
+    return try {
+        JavaBase64.getDecoder().decode(cleaned)
+    } catch (_: NoClassDefFoundError) {
+        android.util.Base64.decode(cleaned, android.util.Base64.DEFAULT)
+    } catch (_: LinkageError) {
+        android.util.Base64.decode(cleaned, android.util.Base64.DEFAULT)
     }
 }
 
@@ -36,7 +45,9 @@ data class SignInContext(
     val srpM1: ByteArray,
     val anisetteHeaders: AnisetteHeaders,
     val adsid: String = "",
-    val idmsToken: String = ""
+    val idmsToken: String = "",
+    val trustedPhoneId: Int? = null,
+    val phoneNumberHint: String? = null
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -94,8 +105,33 @@ class AppleAuthClient(
         const val GSA_ENDPOINT = "https://gsa.apple.com/grandslam/GsService2"
         const val GSA_VALIDATE_ENDPOINT = "https://gsa.apple.com/grandslam/GsService2/validate"
         const val GSA_TRUSTED_DEVICE_ENDPOINT = "https://gsa.apple.com/auth/verify/trusteddevice"
+        const val GSA_SMS_ENDPOINT = "https://gsa.apple.com/auth/verify/phone"
         const val USER_AGENT = "akd/1.0 CFNetwork/978.0.7 Darwin/18.7.0"
-        private val PLIST_MEDIA_TYPE = "text/x-xml-plist; charset=utf-8".toMediaType()
+    }
+
+    private fun parsePlistSafely(body: String, httpCode: Int, stepName: String): Pair<Map<String, Any?>, Boolean> {
+        val trimmed = body.trimStart()
+        val looksLikePlist = trimmed.contains("<plist", ignoreCase = true) ||
+            trimmed.contains("<dict", ignoreCase = true)
+        val parsed: Map<String, Any?> = if (looksLikePlist) {
+            try {
+                ApplePlist.fromXml(body)
+            } catch (_: Throwable) {
+                emptyMap()
+            }
+        } else {
+            emptyMap()
+        }
+        val isNonPlist = !looksLikePlist || parsed.isEmpty()
+        if (isNonPlist) {
+            val first80 = AppDiagnostics.redactSecrets(
+                body.replace(Regex("\\s+"), " ").trim().take(80)
+            )
+            AppDiagnostics.logAuthTrace(
+                "[$stepName] non-plist response: HTTP $httpCode, first80=\"$first80\""
+            )
+        }
+        return parsed to isNonPlist
     }
 
     private val httpClient: OkHttpClient = AppleTrustHelper.createOkHttpClient(timeoutSeconds)
@@ -287,27 +323,7 @@ class AppleAuthClient(
             val initHttpResponse = executeHttpRequest(initHttpRequest)
             AppDiagnostics.logAuthTrace("init response received: HTTP ${initHttpResponse.code}")
 
-            val trimmedInitBody = initHttpResponse.body.trimStart()
-            val looksLikePlist = trimmedInitBody.contains("<plist", ignoreCase = true) ||
-                trimmedInitBody.contains("<dict", ignoreCase = true)
-            val initParsed: Map<String, Any?> = if (looksLikePlist) {
-                try {
-                    ApplePlist.fromXml(initHttpResponse.body)
-                } catch (_: Throwable) {
-                    emptyMap()
-                }
-            } else {
-                emptyMap()
-            }
-            val isNonPlistInit = !looksLikePlist || initParsed.isEmpty()
-            if (isNonPlistInit) {
-                val first80 = AppDiagnostics.redactSecrets(
-                    initHttpResponse.body.replace(Regex("\\s+"), " ").trim().take(80)
-                )
-                AppDiagnostics.logAuthTrace(
-                    "non-plist response: HTTP ${initHttpResponse.code}, first80=\"$first80\""
-                )
-            }
+            val (initParsed, isNonPlistInit) = parsePlistSafely(initHttpResponse.body, initHttpResponse.code, "init")
 
             val initStatus = AppleResponseHelper.parseStatus(initParsed, initHttpResponse.code)
             if (AppDiagnostics.advancedDiagnosticsEnabled) {
@@ -341,7 +357,7 @@ class AppleAuthClient(
                     SignInState.Failure("ProtocolError", "Missing server public key 'B' in GSA init response (keys=${initStatus.activeKeys})", initHttpResponse.body)
                 )
             val cookie = (activeInitDict["c"] ?: "").toString()
-            val iterations = (activeInitDict["i"] as? Long)?.toInt() ?: 20000
+            val iterations = (activeInitDict["i"] as? Number)?.toInt()?.takeIf { it > 0 } ?: 20000
 
             val B = BigInteger(1, bBytes)
             AppDiagnostics.logAuthTrace("init ok: HTTP ${initHttpResponse.code}, protocol=$spProtocol, salt=${salt.size}B, cookie=${cookie.isNotEmpty()}")
@@ -382,7 +398,10 @@ class AppleAuthClient(
             AppDiagnostics.logAuthTrace("complete request sent")
             val completeHttpResponse = executeHttpRequest(completeHttpRequest)
 
-            val completeParsed = ApplePlist.fromXml(completeHttpResponse.body)
+            val (completeParsed, isNonPlistComplete) = parsePlistSafely(completeHttpResponse.body, completeHttpResponse.code, "complete")
+            if (isNonPlistComplete) {
+                return@withContext parseGsaError(completeParsed, completeHttpResponse.body, completeHttpResponse.code, "complete", isNonPlist = true)
+            }
             val completeStatus = AppleResponseHelper.parseStatus(completeParsed, completeHttpResponse.code)
             val activeResponseDict = completeStatus.activeDict
 
@@ -432,7 +451,7 @@ class AppleAuthClient(
                 val preSpdRaw = activeResponseDict["spd"] ?: completeParsed["spd"]
                 val preSpdBytes: ByteArray? = when (preSpdRaw) {
                     is ByteArray -> preSpdRaw
-                    is String -> try { JavaBase64.getDecoder().decode(preSpdRaw.replace("\\s+".toRegex(), "")) } catch (_: Exception) { null }
+                    is String -> try { base64Decode(preSpdRaw) } catch (_: Exception) { null }
                     else -> null
                 }
                 if (preSpdBytes != null) {
@@ -450,6 +469,22 @@ class AppleAuthClient(
                     AppDiagnostics.logAuthTrace("Pre-2FA spd absent in response")
                 }
 
+                // Parse trustedPhoneNumbers if provided (extract actual phone id instead of hardcoding 1)
+                var parsedPhoneId: Int? = null
+                var parsedPhoneHint: String? = null
+                val rawPhones = (activeResponseDict["trustedPhoneNumbers"] ?: completeParsed["trustedPhoneNumbers"]) as? List<*>
+                val firstPhone = rawPhones?.firstOrNull() as? Map<*, *>
+                if (firstPhone != null) {
+                    val rawId = firstPhone["id"]
+                    parsedPhoneId = when (rawId) {
+                        is Number -> rawId.toInt()
+                        is String -> rawId.trim().toIntOrNull()
+                        else -> null
+                    }
+                    parsedPhoneHint = (firstPhone["numberWithDialCode"] ?: firstPhone["pushMode"] ?: firstPhone["lastTwoDigits"])?.toString()?.takeIf { it.isNotBlank() }
+                    AppDiagnostics.logAuthTrace("Parsed trustedPhoneNumbers: count=${rawPhones.size}, selectedId=${parsedPhoneId ?: "none"}")
+                }
+
                 // X-Apple-Identity-Token is built only from adsid + GsIdmsToken that came from the decrypted spd
                 val respCookie = (activeResponseDict["c"] ?: completeParsed["c"] ?: cookie).toString()
 
@@ -465,7 +500,9 @@ class AppleAuthClient(
                     srpM1 = M1,
                     anisetteHeaders = anisetteHeaders,
                     adsid = preAdsid,
-                    idmsToken = preIdmsToken
+                    idmsToken = preIdmsToken,
+                    trustedPhoneId = parsedPhoneId,
+                    phoneNumberHint = parsedPhoneHint
                 )
 
                 // Requirement 2: Re-use the SAME anisetteHeaders passed into signIn
@@ -481,7 +518,7 @@ class AppleAuthClient(
 
                 val prompt = "Two-factor authentication required. Enter the 6-digit verification code sent to your trusted Apple devices."
                 AppDiagnostics.logAuthTrace("2FA challenge received (au=$authType, ec=$statusCode)")
-                return@withContext Result.success(SignInState.NeedsTwoFactor(context, prompt))
+                return@withContext Result.success(SignInState.NeedsTwoFactor(context, prompt, phoneNumberHint = parsedPhoneHint))
             }
 
             // ========================================================
@@ -498,7 +535,7 @@ class AppleAuthClient(
             val spdBytes: ByteArray = when (spdRaw) {
                 is ByteArray -> spdRaw
                 is String -> try {
-                    JavaBase64.getDecoder().decode(spdRaw.replace("\\s+".toRegex(), ""))
+                    base64Decode(spdRaw)
                 } catch (e: Exception) {
                     AppDiagnostics.logAuthTrace("spd base64 decode failed: ${e.message}")
                     return@withContext Result.success(SignInState.Failure("SpdDecodeError", "Failed to decode base64 'spd': ${e.message}"))
@@ -529,7 +566,7 @@ class AppleAuthClient(
             val skRaw = spdDict["sk"]
             val skBytes: ByteArray? = when (skRaw) {
                 is ByteArray -> skRaw
-                is String -> try { JavaBase64.getDecoder().decode(skRaw.trim()) } catch (_: Exception) { null }
+                is String -> try { base64Decode(skRaw) } catch (_: Exception) { null }
                 else -> null
             }
 
@@ -582,7 +619,10 @@ class AppleAuthClient(
             val apptokensHttpResponse = executeHttpRequest(apptokensHttpRequest)
             AppDiagnostics.logAuthTrace("apptokens HTTP status: ${apptokensHttpResponse.code} ${apptokensHttpResponse.message}")
 
-            val apptokensParsed = ApplePlist.fromXml(apptokensHttpResponse.body)
+            val (apptokensParsed, isNonPlistApptokens) = parsePlistSafely(apptokensHttpResponse.body, apptokensHttpResponse.code, "apptokens")
+            if (isNonPlistApptokens) {
+                return@withContext parseGsaError(apptokensParsed, apptokensHttpResponse.body, apptokensHttpResponse.code, "apptokens", isNonPlist = true)
+            }
             val apptokensStatus = AppleResponseHelper.parseStatus(apptokensParsed, apptokensHttpResponse.code)
 
             val activeApptokensDict = apptokensStatus.activeDict
@@ -594,7 +634,7 @@ class AppleAuthClient(
             val etRaw = activeApptokensDict["et"] ?: apptokensParsed["et"]
             val etLen = when (etRaw) {
                 is ByteArray -> etRaw.size
-                is String -> try { JavaBase64.getDecoder().decode(etRaw.replace("\\s+".toRegex(), "")).size } catch (_: Exception) { etRaw.length }
+                is String -> try { base64Decode(etRaw).size } catch (_: Exception) { etRaw.length }
                 else -> 0
             }
             val etPresentStr = if (etRaw != null) "yes ($etLen)" else "no"
@@ -627,7 +667,7 @@ class AppleAuthClient(
             val etBytes: ByteArray = when (etRaw) {
                 is ByteArray -> etRaw
                 is String -> try {
-                    JavaBase64.getDecoder().decode(etRaw.replace("\\s+".toRegex(), ""))
+                    base64Decode(etRaw)
                 } catch (e: Exception) {
                     val reason = "base64 decode failed (${e.message})"
                     AppDiagnostics.logAuthTrace("et decryption failed: reason=$reason")
@@ -713,7 +753,14 @@ class AppleAuthClient(
                     val s = when (v) {
                         is String -> v
                         is ByteArray -> base64Encode(v)
-                        is Map<*, *> -> (v["token"] ?: v.values.firstOrNull())?.toString() ?: ""
+                        is Map<*, *> -> {
+                            val inner = v["token"] ?: v["t"] ?: v.values.firstOrNull()
+                            when (inner) {
+                                is String -> inner
+                                is ByteArray -> base64Encode(inner)
+                                else -> inner?.toString() ?: ""
+                            }
+                        }
                         else -> v?.toString() ?: ""
                     }
                     if (s.isNotEmpty()) tokensMap[k] = s
@@ -746,8 +793,10 @@ class AppleAuthClient(
     ): Result<Unit> = withContext(Dispatchers.IO) {
         try {
             AppDiagnostics.logAuthTrace("trusteddevice request sent")
-            // Requirement 2: Re-use the exact same anisetteHeaders from context (one single fetch per sign-in attempt)
+            // Re-use the exact same anisetteHeaders & device profile from init (preventing HTTP 403 / -22411 header desync)
             val anisette = context.anisetteHeaders
+            val (effectiveClientInfo, effectiveUserAgent, profileName) =
+                AppDiagnostics.resolveDeviceDescription(anisette.clientInfo, USER_AGENT)
 
             val identityToken = if (context.adsid.isNotEmpty() && context.idmsToken.isNotEmpty()) {
                 val raw = "${context.adsid}:${context.idmsToken}"
@@ -760,45 +809,98 @@ class AppleAuthClient(
             val requestBuilder = Request.Builder()
                 .url(GSA_TRUSTED_DEVICE_ENDPOINT)
                 .get()
-                // Field-by-field parity with AltSign's ALTAppleAPI+Authentication.m:
+                .apply {
+                    // Apply Anisette headers first so resolved profile overrides X-MMe-Client-Info consistently
+                    anisette.toHeaderMap().forEach { (k, v) -> header(k, v) }
+                    if (identityToken.isNotEmpty()) {
+                        header("X-Apple-Identity-Token", identityToken)
+                    }
+                }
                 .header("Content-Type", "text/x-xml-plist")
-                .header("User-Agent", "Xcode")
+                .header("User-Agent", effectiveUserAgent)
                 .header("Accept", "text/x-xml-plist")
                 .header("Accept-Language", "en-us")
                 .header("X-Apple-App-Info", "com.apple.gs.xcode.auth")
                 .header("X-Xcode-Version", "11.2 (11B41)")
-                .header("X-MMe-Client-Info", anisette.clientInfo)
-                .apply {
-                    if (identityToken.isNotEmpty()) {
-                        header("X-Apple-Identity-Token", identityToken)
-                    }
-                    anisette.toHeaderMap().forEach { (k, v) -> header(k, v) }
-                }
+                .header("X-MMe-Client-Info", effectiveClientInfo)
 
             val builtRequest = requestBuilder.build()
             val headerNames = builtRequest.headers.names().sorted().joinToString(", ")
-            AppDiagnostics.logAuthTrace("trusteddevice request headers: $headerNames")
+            AppDiagnostics.logAuthTrace("trusteddevice request headers (profile=$profileName): $headerNames")
 
             val httpResponse = executeHttpRequest(builtRequest)
             AppDiagnostics.logAuthTrace("trusteddevice HTTP status: ${httpResponse.code}")
 
             if (httpResponse.code !in 200..299) {
-                val parsed = try { ApplePlist.fromXml(httpResponse.body) } catch (_: Exception) { null }
-                val errorMsg = if (parsed != null) {
-                    @Suppress("UNCHECKED_CAST")
-                    val statusDict = (parsed["Response"] as? Map<String, Any?>)?.get("Status") as? Map<String, Any?>
-                        ?: parsed["Status"] as? Map<String, Any?>
-                    statusDict?.get("em")?.toString()
-                } else null
-
-                val finalError = errorMsg
-                    ?: "Apple rejected 2FA verification push request (HTTP ${httpResponse.code}: ${httpResponse.message})"
+                val (parsed, isNonPlist) = parsePlistSafely(httpResponse.body, httpResponse.code, "trusteddevice")
+                val status = AppleResponseHelper.parseStatus(parsed, httpResponse.code)
+                val classified = AppleResponseHelper.classifyError("trusteddevice", status, isNonPlist = isNonPlist)
+                val finalError = status.errorMessage ?: classified.plainEnglishMessage
                 return@withContext Result.failure(IOException(finalError))
             }
 
             Result.success(Unit)
         } catch (e: Exception) {
             AppDiagnostics.logAuthTrace("trusteddevice request failed: ${e.message}")
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Triggers an SMS 2FA code to the trusted phone ID parsed from Apple's complete response.
+     * Never hardcodes phone ID "1".
+     */
+    suspend fun triggerSmsVerification(
+        context: SignInContext,
+        phoneIdOverride: Int? = null
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        val phoneId = phoneIdOverride ?: context.trustedPhoneId
+            ?: return@withContext Result.failure(IOException("No trusted phone ID returned by Apple for SMS verification."))
+        try {
+            AppDiagnostics.logAuthTrace("SMS 2FA request sent (phoneId=$phoneId)")
+            val anisette = context.anisetteHeaders
+            val (effectiveClientInfo, effectiveUserAgent, _) =
+                AppDiagnostics.resolveDeviceDescription(anisette.clientInfo, USER_AGENT)
+            val identityToken = if (context.adsid.isNotEmpty() && context.idmsToken.isNotEmpty()) {
+                base64Encode("${context.adsid}:${context.idmsToken}".toByteArray(Charsets.UTF_8))
+            } else {
+                ""
+            }
+            val payload = ApplePlist.toXml(
+                mapOf(
+                    "phoneNumber" to mapOf("id" to phoneId),
+                    "mode" to "sms"
+                )
+            )
+            val request = Request.Builder()
+                .url(GSA_SMS_ENDPOINT)
+                .apply {
+                    anisette.toHeaderMap().forEach { (k, v) -> header(k, v) }
+                    if (identityToken.isNotEmpty()) {
+                        header("X-Apple-Identity-Token", identityToken)
+                    }
+                }
+                .header("Content-Type", "text/x-xml-plist")
+                .header("User-Agent", effectiveUserAgent)
+                .header("Accept", "text/x-xml-plist")
+                .header("Accept-Language", "en-us")
+                .header("X-Apple-App-Info", "com.apple.gs.xcode.auth")
+                .header("X-Xcode-Version", "11.2 (11B41)")
+                .header("X-MMe-Client-Info", effectiveClientInfo)
+                .put(payload.toByteArray(Charsets.UTF_8).toRequestBody(null))
+                .build()
+
+            val httpResponse = executeHttpRequest(request)
+            AppDiagnostics.logAuthTrace("SMS 2FA HTTP status: ${httpResponse.code}")
+            if (httpResponse.code !in 200..299) {
+                val (parsed, isNonPlist) = parsePlistSafely(httpResponse.body, httpResponse.code, "sms")
+                val status = AppleResponseHelper.parseStatus(parsed, httpResponse.code)
+                val classified = AppleResponseHelper.classifyError("sms", status, isNonPlist = isNonPlist)
+                return@withContext Result.failure(IOException(status.errorMessage ?: classified.plainEnglishMessage))
+            }
+            Result.success(Unit)
+        } catch (e: Exception) {
+            AppDiagnostics.logAuthTrace("SMS 2FA request failed: ${e.message}")
             Result.failure(e)
         }
     }
@@ -814,8 +916,10 @@ class AppleAuthClient(
         try {
             AppDiagnostics.logAuthTrace("Submitting 2FA code to $GSA_VALIDATE_ENDPOINT (GET)...")
 
-            // Requirement 2: Re-use the exact same anisetteHeaders from context (one single fetch per sign-in attempt)
+            // Re-use the exact same anisetteHeaders & device profile from init (preventing HTTP 403 / -22411 header desync)
             val anisette = context.anisetteHeaders
+            val (effectiveClientInfo, effectiveUserAgent, profileName) =
+                AppDiagnostics.resolveDeviceDescription(anisette.clientInfo, USER_AGENT)
             val cpdMap = anisette.toHeaderMap()
             val identityToken = if (context.adsid.isNotEmpty() && context.idmsToken.isNotEmpty()) {
                 val raw = "${context.adsid}:${context.idmsToken}"
@@ -831,34 +935,36 @@ class AppleAuthClient(
             val requestBuilder = Request.Builder()
                 .url(GSA_VALIDATE_ENDPOINT)
                 .get()
-                // Field-by-field parity with AltSign's validate implementation:
+                .apply {
+                    // Apply Anisette headers first so resolved profile overrides X-MMe-Client-Info consistently
+                    cpdMap.forEach { (k, v) -> header(k, v) }
+                    if (identityToken.isNotEmpty()) {
+                        header("X-Apple-Identity-Token", identityToken)
+                    }
+                }
                 .header("Content-Type", "text/x-xml-plist")
-                .header("User-Agent", "Xcode")
+                .header("User-Agent", effectiveUserAgent)
                 .header("Accept", "text/x-xml-plist")
                 .header("Accept-Language", "en-us")
                 .header("X-Apple-App-Info", "com.apple.gs.xcode.auth")
                 .header("X-Xcode-Version", "11.2 (11B41)")
-                .header("X-MMe-Client-Info", anisette.clientInfo)
+                .header("X-MMe-Client-Info", effectiveClientInfo)
                 .header("security-code", code.trim())
-                .apply {
-                    if (identityToken.isNotEmpty()) {
-                        header("X-Apple-Identity-Token", identityToken)
-                    }
-                    cpdMap.forEach { (k, v) -> header(k, v) }
-                }
 
             val builtRequest = requestBuilder.build()
             val headerNames = builtRequest.headers.names().sorted().joinToString(", ")
-            AppDiagnostics.logAuthTrace("validate request headers: $headerNames (X-Apple-Identity-Token sent=$idTokenSentStr)")
+            AppDiagnostics.logAuthTrace("validate request headers (profile=$profileName): $headerNames (X-Apple-Identity-Token sent=$idTokenSentStr)")
 
             val validateHttpResponse = executeHttpRequest(builtRequest)
             AppDiagnostics.logAuthTrace("2FA validate HTTP status: ${validateHttpResponse.code} ${validateHttpResponse.message}")
-            val parsed = ApplePlist.fromXml(validateHttpResponse.body)
+            val (parsed, isNonPlistValidate) = parsePlistSafely(validateHttpResponse.body, validateHttpResponse.code, "validate")
             val validateStatus = AppleResponseHelper.parseStatus(parsed, validateHttpResponse.code)
             AppDiagnostics.logAuthTrace("2FA validate response: length=${validateHttpResponse.body.length}, keys=${validateStatus.topLevelKeys}")
 
-            if (!validateStatus.isSuccess) {
-                val failureDesc = if (validateStatus.errorCode == -21669) {
+            if (isNonPlistValidate || !validateStatus.isSuccess) {
+                val failureDesc = if (isNonPlistValidate) {
+                    AppleResponseHelper.classifyError("validate request", validateStatus, isNonPlist = true).toCombinedDisplayString()
+                } else if (validateStatus.errorCode == -21669) {
                     "[validate request] HTTP ${validateHttpResponse.code}, ec=-21669 (identityToken sent=$idTokenSentStr): Incorrect verification code"
                 } else {
                     val rawErr = AppleResponseHelper.formatErrorMessage("validate request", validateStatus)
@@ -866,14 +972,15 @@ class AppleAuthClient(
                 }
                 AppDiagnostics.logAuthTrace("2FA validate error: $failureDesc")
                 return@withContext Result.success(
-                    SignInState.Failure(validateStatus.rawErrorCodeStr ?: "AuthError", failureDesc, validateHttpResponse.body)
+                    SignInState.Failure(validateStatus.rawErrorCodeStr ?: if (isNonPlistValidate) "HTTP_${validateHttpResponse.code}" else "AuthError", failureDesc, validateHttpResponse.body)
                 )
             }
 
             AppDiagnostics.logAuthTrace("2FA code accepted: [validate request] ok (HTTP ${validateHttpResponse.code}, ec=${validateStatus.rawErrorCodeStr ?: "null"}, identityToken sent=$idTokenSentStr). Starting second SRP pass...")
 
-            // Re-run the full SRP login (steps A to C) now that 2FA is validated, reusing the SAME anisette headers!
-            val secondPassResult = signIn(context.appleId, context.password, context.anisetteHeaders)
+            // Re-run the full SRP login (steps A to C) with refreshed X-Apple-I-Client-Time while keeping the same anisette identity
+            val refreshedAnisette = context.anisetteHeaders.copy(clientTime = AnisetteClient.currentUtcIso8601())
+            val secondPassResult = signIn(context.appleId, context.password, refreshedAnisette)
             val resultState = secondPassResult.getOrNull()
             val stateName = when (resultState) {
                 is SignInState.Success -> "Success"
@@ -917,7 +1024,8 @@ class AppleAuthClient(
             .header("Accept", "*/*")
             .header("User-Agent", userAgent)
             .header("X-MMe-Client-Info", clientInfo)
-            .post(xmlPayload.toRequestBody(PLIST_MEDIA_TYPE))
+            // Pass null MediaType so OkHttp does not append "; charset=utf-8" to Content-Type
+            .post(xmlPayload.toByteArray(Charsets.UTF_8).toRequestBody(null))
             .build()
     }
 

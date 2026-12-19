@@ -20,7 +20,7 @@ Java_com_aistudio_iossideloadbridge_app_usb_UsbBridge_nativeGetLockdownDeviceInf
     if (storage_dir) {
         setenv("XDG_CONFIG_HOME", storage_dir, 1);
         setenv("HOME", storage_dir, 1);
-        setenv("USBMUXD_SOCKET_ADDRESS", "127.0.0.1:27015", 1);
+        setenv("USBMUXD_SOCKET_ADDRESS", "127.0.0.1:27015", 0);
     }
 
     idevice_set_debug_level(1);

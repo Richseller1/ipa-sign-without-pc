@@ -148,7 +148,7 @@ class SrpAuthUnitTest {
         assertEquals("https://gsa.apple.com/grandslam/GsService2", inspection.endpoint)
         assertEquals("text/x-xml-plist", inspection.httpHeaders["Content-Type"])
         assertEquals("*/*", inspection.httpHeaders["Accept"])
-        assertEquals("Xcode", inspection.httpHeaders["User-Agent"])
+        assertEquals(AppleAuthClient.USER_AGENT, inspection.httpHeaders["User-Agent"])
         assertEquals(mockAnisette.clientInfo, inspection.httpHeaders["X-MMe-Client-Info"])
         org.junit.Assert.assertFalse(inspection.httpHeaders.containsKey("X-Apple-I-MD"))
         assertTrue(inspection.xmlPayload.contains("<key>X-Apple-I-MD</key>"))

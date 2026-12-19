@@ -23,7 +23,6 @@ local.properties
 !app/src/main/jniLibs/**
 !gradle/wrapper/gradle-wrapper.jar
 !gradlew
--e 
 *.jks
 *.p12
 *.mobileprovision

@@ -40,6 +40,9 @@ object AppDiagnostics {
     private const val KEY_SELECTED_ANISETTE_HOST = "selected_anisette_host"
     private const val KEY_ANISETTE_HOST_LIST = "anisette_host_list"
     private const val KEY_ADV_DIAG_ENABLED = "advanced_diagnostics_enabled"
+    private const val KEY_VERBOSE_LOGGING_ENABLED = "verbose_logging_enabled"
+    private const val KEY_PERSISTENT_DEVICE_ID = "persistent_anisette_device_id"
+    private const val KEY_PERSISTENT_MD_LU = "persistent_anisette_md_lu"
 
     const val ANDROID_CLIENT_INFO = "<Pixel 7> <Android;14;UQ1A.240205.002> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
     const val WINDOWS_CLIENT_INFO = "<PC> <Windows;6.2(0,0);9200> <com.apple.AuthKit/1 (com.apple.iTunes/12.12.4.1)>"
@@ -61,6 +64,45 @@ object AppDiagnostics {
 
     @Volatile
     var advancedDiagnosticsEnabled: Boolean = false
+
+    @Volatile
+    var verboseLoggingEnabled: Boolean = false
+
+    @Volatile
+    private var persistentDeviceId: String? = null
+
+    @Volatile
+    private var persistentMdLu: String? = null
+
+    private fun sha256HexUpper(input: String): String {
+        val digest = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(input.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02X".format(it.toInt() and 0xFF) }
+    }
+
+    /**
+     * Returns a persistent random uppercase UUID for X-Mme-Device-Id fallback.
+     */
+    @Synchronized
+    fun getOrCreateDeviceIdFallback(): String {
+        val existing = persistentDeviceId
+        if (!existing.isNullOrBlank()) return existing
+        val generated = java.util.UUID.randomUUID().toString().uppercase(Locale.US)
+        persistentDeviceId = generated
+        return generated
+    }
+
+    /**
+     * Returns the 64-char hex SHA-256 digest of the persistent device ID for X-Apple-I-MD-LU fallback.
+     */
+    @Synchronized
+    fun getOrCreateMdLuFallback(): String {
+        val existing = persistentMdLu
+        if (!existing.isNullOrBlank()) return existing
+        val digest = sha256HexUpper(getOrCreateDeviceIdFallback())
+        persistentMdLu = digest
+        return digest
+    }
 
     @Volatile
     var selectedAnisetteHost: String? = null
@@ -88,6 +130,19 @@ object AppDiagnostics {
             customUserAgent = prefs.getString(KEY_CUSTOM_USER_AGENT, "") ?: ""
             selectedAnisetteHost = prefs.getString(KEY_SELECTED_ANISETTE_HOST, null)?.takeIf { it.isNotBlank() }
             advancedDiagnosticsEnabled = prefs.getBoolean(KEY_ADV_DIAG_ENABLED, false)
+            verboseLoggingEnabled = prefs.getBoolean(KEY_VERBOSE_LOGGING_ENABLED, false)
+            val savedDeviceId = prefs.getString(KEY_PERSISTENT_DEVICE_ID, null)?.takeIf { it.isNotBlank() }
+            val savedMdLu = prefs.getString(KEY_PERSISTENT_MD_LU, null)?.takeIf { it.isNotBlank() }
+            val resolvedDeviceId = savedDeviceId ?: java.util.UUID.randomUUID().toString().uppercase(Locale.US)
+            val resolvedMdLu = savedMdLu ?: sha256HexUpper(resolvedDeviceId)
+            persistentDeviceId = resolvedDeviceId
+            persistentMdLu = resolvedMdLu
+            if (savedDeviceId == null || savedMdLu == null) {
+                prefs.edit()
+                    .putString(KEY_PERSISTENT_DEVICE_ID, resolvedDeviceId)
+                    .putString(KEY_PERSISTENT_MD_LU, resolvedMdLu)
+                    .apply()
+            }
             val savedHostsRaw = prefs.getString(KEY_ANISETTE_HOST_LIST, null)
             if (!savedHostsRaw.isNullOrBlank()) {
                 val parsed = savedHostsRaw.lines().map { AnisetteClient.extractHostName(it) }.filter { it.isNotEmpty() }.distinct()
@@ -109,6 +164,7 @@ object AppDiagnostics {
                 .putString(KEY_CUSTOM_USER_AGENT, customUserAgent)
                 .putString(KEY_SELECTED_ANISETTE_HOST, selectedAnisetteHost ?: "")
                 .putBoolean(KEY_ADV_DIAG_ENABLED, advancedDiagnosticsEnabled)
+                .putBoolean(KEY_VERBOSE_LOGGING_ENABLED, verboseLoggingEnabled)
                 .putString(
                     KEY_ANISETTE_HOST_LIST,
                     if (customAnisetteHosts.isNotEmpty()) customAnisetteHosts.joinToString("\n") else ""
@@ -187,14 +243,16 @@ object AppDiagnostics {
         // Mask passwords
         s = s.replace(Regex("""(?i)\b(password)\b[\"']?\s*[:=]\s*[\"']?[^\s\"',;]+"""), "$1: ***")
         // Mask auth tokens, session IDs & device/anisette identifiers
-        s = s.replace(Regex("""(?i)\b(authToken|idmsToken|adsid|dsid|pet|passwordToken|X-Apple-GS-Token|X-Apple-I-Identity-Id|deviceId|X-Mme-Device-Id|X-Apple-I-MD|X-Apple-I-MD-M|X-Apple-I-MD-LU)\b[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9+/=._-]+"""), "$1=***")
+        s = s.replace(Regex("""(?i)\b(authToken|idmsToken|adsid|dsid|pet|passwordToken|X-Apple-GS-Token|X-Apple-Identity-Token|X-Apple-I-Identity-Id|deviceId|X-Mme-Device-Id|X-Apple-I-MD-M|X-Apple-I-MD-LU|X-Apple-I-MD)\b[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9+/=._-]+"""), "$1=***")
         s = s.replace(Regex("""(?i)\b(token)\b[\"']?\s*=\s*[\"']?[A-Za-z0-9+/=._-]+"""), "$1=***")
-        // Mask 6-digit 2FA codes
-        s = s.replace(Regex("""(?i)\b(code|twoFactorCode)\b[\"']?\s*[:=]\s*[\"']?\d{6}"""), "$1=******")
+        // Mask 6-digit 2FA codes & security-code header
+        s = s.replace(Regex("""(?i)\b(code|twoFactorCode|security-code)\b[\"']?\s*[:=]\s*[\"']?\d{6}"""), "$1=******")
         // Mask email addresses / account names (e.g. a***@domain.com)
         s = s.replace(Regex("""\b([A-Za-z0-9_.+-])[A-Za-z0-9_.+-]*@([A-Za-z0-9-]+\.[A-Za-z0-9-.]+)\b"""), "$1***@$2")
         // Mask full UUID device IDs (8-4-4-4-12 hex)
         s = s.replace(Regex("""\b([0-9a-fA-F]{4})[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"""), "$1****-****-****-****-************")
+        // Mask modern Apple UDIDs (8-16 hex)
+        s = s.replace(Regex("""\b([0-9a-fA-F]{4})[0-9a-fA-F]{4}-[0-9a-fA-F]{16}\b"""), "$1****-****************")
         // Mask SRP keys & large byte arrays
         s = s.replace(Regex("""(?i)\b(srpA|srpB|srpK|srpM1|salt)\b[\"']?\s*[:=]\s*[\"']?[A-Za-z0-9+/=._-]{16,}"""), "$1=***")
         return s
@@ -272,8 +330,9 @@ object AppDiagnostics {
     // ---- 4. Native Logcat Reader ----
     fun readNativeLogcat(maxLines: Int = 80): List<String> {
         val logs = mutableListOf<String>()
+        var process: Process? = null
         try {
-            val process = Runtime.getRuntime().exec(arrayOf(
+            process = ProcessBuilder(
                 "logcat", "-d", "-v", "time",
                 "usbmuxd-android-bridge:V",
                 "usbmuxd:V",
@@ -282,7 +341,9 @@ object AppDiagnostics {
                 "libusb:V",
                 "AppDiagnostics:V",
                 "*:S"
-            ))
+            )
+                .redirectErrorStream(true)
+                .start()
             BufferedReader(InputStreamReader(process.inputStream)).use { reader ->
                 var line: String?
                 while (reader.readLine().also { line = it } != null) {
@@ -291,6 +352,11 @@ object AppDiagnostics {
             }
         } catch (e: Exception) {
             logs.add("[DIAG] Could not read logcat: ${e.message}")
+        } finally {
+            try {
+                process?.destroy()
+            } catch (_: Exception) {
+            }
         }
         return logs.takeLast(maxLines)
     }

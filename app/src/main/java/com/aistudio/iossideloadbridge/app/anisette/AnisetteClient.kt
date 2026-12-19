@@ -9,6 +9,10 @@ import okhttp3.Request
 import org.json.JSONObject
 import java.io.IOException
 import java.net.URI
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
 
 /**
@@ -85,6 +89,52 @@ class AnisetteClient(
 ) {
     companion object {
         private const val TAG = "AnisetteClient"
+        const val DEFAULT_CLIENT_INFO = "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"
+
+        fun currentUtcIso8601(): String {
+            val sdf = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", Locale.US)
+            sdf.timeZone = TimeZone.getTimeZone("UTC")
+            return sdf.format(Date())
+        }
+
+        private fun buildHeadersFromJson(
+            serverUrl: String,
+            json: JSONObject,
+            implVersion: String?
+        ): Pair<AnisetteHeaders, Map<String, String>> {
+            val serverClientTime = json.optString("X-Apple-I-Client-Time", "").trim()
+            val serverMdLu = json.optString("X-Apple-I-MD-LU", "").trim()
+            val serverDeviceId = json.optString("X-Mme-Device-Id", "").trim()
+            val serverClientInfo = json.optString("X-MMe-Client-Info", "").trim()
+
+            val clientTimeSource = if (serverClientTime.isNotEmpty()) "server" else "local-fallback"
+            val mdLuSource = if (serverMdLu.isNotEmpty()) "server" else "local-fallback"
+            val deviceIdSource = if (serverDeviceId.isNotEmpty()) "server" else "local-fallback"
+            val clientInfoSource = if (serverClientInfo.isNotEmpty()) "server" else "local-fallback"
+
+            val headers = AnisetteHeaders(
+                serverUsed = serverUrl,
+                clientTime = serverClientTime.ifEmpty { currentUtcIso8601() },
+                md = json.getString("X-Apple-I-MD"),
+                mdM = json.getString("X-Apple-I-MD-M"),
+                mdRinfo = json.optString("X-Apple-I-MD-RINFO", "").trim().ifEmpty { "17106176" },
+                mdLu = serverMdLu.ifEmpty { AppDiagnostics.getOrCreateMdLuFallback() },
+                srlNo = json.optString("X-Apple-I-SRL-NO", "").trim().ifEmpty { "0" },
+                clientInfo = serverClientInfo.ifEmpty { DEFAULT_CLIENT_INFO },
+                timeZone = json.optString("X-Apple-I-TimeZone", "").trim().ifEmpty { "UTC" },
+                locale = json.optString("X-Apple-Locale", "").trim().ifEmpty { "en_US" },
+                deviceId = serverDeviceId.ifEmpty { AppDiagnostics.getOrCreateDeviceIdFallback() },
+                implementationVersion = implVersion
+            )
+
+            val fieldSources = mapOf(
+                "X-Apple-I-Client-Time" to clientTimeSource,
+                "X-Apple-I-MD-LU" to mdLuSource,
+                "X-Mme-Device-Id" to deviceIdSource,
+                "X-MMe-Client-Info" to clientInfoSource
+            )
+            return headers to fieldSources
+        }
 
         /**
          * Known official and community SideStore/AltServer anisette servers
@@ -188,7 +238,8 @@ class AnisetteClient(
      * @return Result containing [AnisetteHeaders] or failure with aggregated error details
      */
     suspend fun fetchAnisetteHeaders(
-        preferredServer: String? = AppDiagnostics.selectedAnisetteHost
+        preferredServer: String? = AppDiagnostics.selectedAnisetteHost,
+        includeClientInfoDiagnostic: Boolean = false
     ): Result<AnisetteHeaders> =
         withContext(Dispatchers.IO) {
             val activeServers = getActiveServers()
@@ -247,34 +298,27 @@ class AnisetteClient(
 
                         val json = JSONObject(body)
 
-                        // Validate that essential OTP headers exist (do not log raw JSON body)
-                        if (!json.has("X-Apple-I-MD") || !json.has("X-Apple-I-MD-M")) {
-                            val msg = AppDiagnostics.redactSecrets("$serverHost returned JSON missing X-Apple-I-MD/X-Apple-I-MD-M")
+                        // Validate that essential OTP headers exist and are non-blank (do not log raw JSON body)
+                        val mdVal = json.optString("X-Apple-I-MD", "").trim()
+                        val mdMVal = json.optString("X-Apple-I-MD-M", "").trim()
+                        if (mdVal.isEmpty() || mdMVal.isEmpty()) {
+                            val msg = AppDiagnostics.redactSecrets("$serverHost returned JSON missing/empty X-Apple-I-MD/X-Apple-I-MD-M")
                             Log.w(TAG, msg)
                             errorLog.add(msg)
                             return@use
                         }
 
-                        val headers = AnisetteHeaders(
-                            serverUsed = server,
-                            clientTime = json.optString("X-Apple-I-Client-Time", ""),
-                            md = json.getString("X-Apple-I-MD"),
-                            mdM = json.getString("X-Apple-I-MD-M"),
-                            mdRinfo = json.optString("X-Apple-I-MD-RINFO", "17106176"),
-                            mdLu = json.optString("X-Apple-I-MD-LU", ""),
-                            srlNo = json.optString("X-Apple-I-SRL-NO", "0"),
-                            clientInfo = json.optString("X-MMe-Client-Info", "<MacBookPro13,2> <macOS;13.1;22C65> <com.apple.AuthKit/1 (com.apple.akd/1.0)>"),
-                            timeZone = json.optString("X-Apple-I-TimeZone", "UTC"),
-                            locale = json.optString("X-Apple-Locale", "en_US"),
-                            deviceId = json.optString("X-Mme-Device-Id", ""),
-                            implementationVersion = implVersion
-                        )
+                        val (headers, fieldSources) = buildHeadersFromJson(server, json, implVersion)
+                        val sourceSummary = fieldSources.entries.joinToString(", ") { "${it.key}=${it.value}" }
 
+                        AppDiagnostics.logAuthTrace("Anisette field sources ($serverHost): $sourceSummary")
                         AppDiagnostics.logAdvancedAuthTrace(
                             "Anisette server used (host name): $serverHost | tried in order: [${triedHostNames.joinToString(", ")}] | fallback list: [${fallbackHostNames.joinToString(", ")}]"
                         )
-                        // Read /v3/client_info for Diagnostics only (do not auto-apply)
-                        fetchServerClientInfoPage(server)
+                        // Read /v3/client_info for Diagnostics only when requested (never auto-applied or blocking normal sign-in)
+                        if (includeClientInfoDiagnostic || AppDiagnostics.advancedDiagnosticsEnabled) {
+                            fetchServerClientInfoPage(server)
+                        }
                         Log.i(TAG, AppDiagnostics.redactSecrets("Successfully retrieved Anisette headers from host $serverHost in ${duration}ms ($implVersion)"))
                         return@withContext Result.success(headers)
                     }
@@ -327,31 +371,20 @@ class AnisetteClient(
                 val body = response.body?.string() ?: ""
                 val json = JSONObject(body)
 
-                if (!json.has("X-Apple-I-MD") || !json.has("X-Apple-I-MD-M")) {
+                val mdVal = json.optString("X-Apple-I-MD", "").trim()
+                val mdMVal = json.optString("X-Apple-I-MD-M", "").trim()
+                if (mdVal.isEmpty() || mdMVal.isEmpty()) {
                     return@withContext ServerCheckResult(
                         serverUrl = cleanUrl,
                         isReachable = false,
                         statusCode = code,
                         responseTimeMs = duration,
                         implementationVersion = implVersion,
-                        errorMessage = "Invalid JSON schema: missing X-Apple-I-MD headers"
+                        errorMessage = "Invalid JSON schema: missing/empty X-Apple-I-MD headers"
                     )
                 }
 
-                val headers = AnisetteHeaders(
-                    serverUsed = cleanUrl,
-                    clientTime = json.optString("X-Apple-I-Client-Time", ""),
-                    md = json.getString("X-Apple-I-MD"),
-                    mdM = json.getString("X-Apple-I-MD-M"),
-                    mdRinfo = json.optString("X-Apple-I-MD-RINFO", "17106176"),
-                    mdLu = json.optString("X-Apple-I-MD-LU", ""),
-                    srlNo = json.optString("X-Apple-I-SRL-NO", "0"),
-                    clientInfo = json.optString("X-MMe-Client-Info", ""),
-                    timeZone = json.optString("X-Apple-I-TimeZone", "UTC"),
-                    locale = json.optString("X-Apple-Locale", "en_US"),
-                    deviceId = json.optString("X-Mme-Device-Id", ""),
-                    implementationVersion = implVersion
-                )
+                val (headers, _) = buildHeadersFromJson(cleanUrl, json, implVersion)
 
                 ServerCheckResult(
                     serverUrl = cleanUrl,

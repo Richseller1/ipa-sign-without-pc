@@ -53,6 +53,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <signal.h>
 #include <android/log.h>
 
 #include "usb.h"     /* usb_android.h is a drop-in rename of this */
@@ -79,6 +80,10 @@ const char *usbmuxd_get_storage_dir(void)
 }
 
 static pthread_t g_daemon_thread;
+static pthread_mutex_t g_init_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_init_cond = PTHREAD_COND_INITIALIZER;
+static int g_init_done = 0;
+static int g_init_status = -1;
 static volatile int g_running = 0;
 static int g_listenfd = -1;
 static int g_tcp_listenfd = -1;
@@ -189,6 +194,7 @@ static void embedded_main_loop(int listenfd, int tcp_listenfd)
         int to = usb_get_timeout();
         int dto = device_get_timeout();
         if (dto < to) to = dto;
+        if (to > 250 || to < 0) to = 250;
 
         fdlist_reset(&pollfds);
         fdlist_add(&pollfds, FD_LISTEN, listenfd, POLLIN);
@@ -234,6 +240,15 @@ out:
     fdlist_free(&pollfds);
 }
 
+static void signal_daemon_init(int status)
+{
+    pthread_mutex_lock(&g_init_mutex);
+    g_init_status = status;
+    g_init_done = 1;
+    pthread_cond_broadcast(&g_init_cond);
+    pthread_mutex_unlock(&g_init_mutex);
+}
+
 static void *daemon_thread_main(void *arg)
 {
     (void)arg;
@@ -244,10 +259,20 @@ static void *daemon_thread_main(void *arg)
     if (usb_init() < 0) {
         LOGE("usb_init failed");
         g_running = 0;
+        if (g_listenfd >= 0) {
+            close(g_listenfd);
+            g_listenfd = -1;
+        }
+        if (g_tcp_listenfd >= 0) {
+            close(g_tcp_listenfd);
+            g_tcp_listenfd = -1;
+        }
+        signal_daemon_init(-1);
         return NULL;
     }
     device_init();
     client_init();
+    signal_daemon_init(0);
 
     LOGI("embedded usbmuxd entering main loop (UNIX abstract fd %d, TCP fd %d)", g_listenfd, g_tcp_listenfd);
     embedded_main_loop(g_listenfd, g_tcp_listenfd);
@@ -293,6 +318,11 @@ int usbmuxd_embedded_start(const char *abstract_socket_name, const char *storage
         setenv("USBMUXD_SOCKET_ADDRESS", "127.0.0.1:27015", 1);
     }
 
+    pthread_mutex_lock(&g_init_mutex);
+    g_init_done = 0;
+    g_init_status = -1;
+    pthread_mutex_unlock(&g_init_mutex);
+
     g_running = 1;
     if (pthread_create(&g_daemon_thread, NULL, daemon_thread_main, NULL) != 0) {
         LOGE("pthread_create failed: %s", strerror(errno));
@@ -303,6 +333,18 @@ int usbmuxd_embedded_start(const char *abstract_socket_name, const char *storage
             close(g_tcp_listenfd);
             g_tcp_listenfd = -1;
         }
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_init_mutex);
+    while (!g_init_done) {
+        pthread_cond_wait(&g_init_cond, &g_init_mutex);
+    }
+    int init_status = g_init_status;
+    pthread_mutex_unlock(&g_init_mutex);
+
+    if (init_status != 0) {
+        pthread_join(g_daemon_thread, NULL);
         return -1;
     }
 

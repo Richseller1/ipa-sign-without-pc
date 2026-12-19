@@ -1253,7 +1253,7 @@ fun InstallTabScreen(
 
     fun isSessionRejectedOrExpired(err: Throwable): Boolean {
         if (err is com.aistudio.iossideloadbridge.app.provisioning.AppleDeveloperException) {
-            if (err.resultCode == 1100 || err.resultCode == 1102 || err.resultCode == -22411) return true
+            if (err.resultCode == 1100 || err.resultCode == 401 || err.resultCode == 403) return true
         }
         val msg = err.message ?: ""
         return msg.contains("session has expired", ignoreCase = true) ||
@@ -1262,7 +1262,6 @@ fun InstallTabScreen(
             msg.contains("HTTP 403", ignoreCase = true) ||
             msg.contains("X-Apple-GS-Token) is missing", ignoreCase = true) ||
             msg.contains("token is missing", ignoreCase = true) ||
-            msg.contains("rejected", ignoreCase = true) ||
             msg.contains("unauthorized", ignoreCase = true)
     }
 
@@ -1390,8 +1389,10 @@ fun InstallTabScreen(
                     deviceUdid = targetUdid,
                     deviceName = targetDeviceName
                 ) { stageIdx, stageMsg ->
-                    provisioningStageIndex = stageIdx
-                    provisioningStageMessage = stageMsg
+                    coroutineScope.launch(Dispatchers.Main) {
+                        provisioningStageIndex = stageIdx
+                        provisioningStageMessage = stageMsg
+                    }
                 }
 
                 result.onSuccess { identity ->
@@ -1552,9 +1553,8 @@ fun InstallTabScreen(
                     try {
                         val aniResult = anisetteClient.fetchAnisetteHeaders()
                         val anisette = aniResult.getOrElse {
-                            signInCooldownSeconds = 60
                             authErrorMessage = com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.redactSecrets(
-                                "Could not fetch Anisette data: ${it.message}"
+                                "Could not fetch Anisette data (no request sent to Apple): ${it.message}"
                             )
                             return@launch
                         }
@@ -1809,11 +1809,17 @@ fun InstallTabScreen(
                                 stage = "PREPARING",
                                 percent = 0
                             )
+                            var lastCopyPct = -1
                             tempUnsignedFile = copyUriToCache(context, ipaUri) { copied, total ->
                                 val pct = if (total > 0) ((copied * 100) / total).toInt() else 0
-                                val mbCopied = copied / (1024 * 1024)
-                                val mbTotal = total / (1024 * 1024)
-                                copyProgressText = "Caching IPA: $pct% ($mbCopied MB / $mbTotal MB)"
+                                if (pct != lastCopyPct) {
+                                    lastCopyPct = pct
+                                    val mbCopied = copied / (1024 * 1024)
+                                    val mbTotal = total / (1024 * 1024)
+                                    coroutineScope.launch(Dispatchers.Main) {
+                                        copyProgressText = "Caching IPA: $pct% ($mbCopied MB / $mbTotal MB)"
+                                    }
+                                }
                             }
                             copyProgressText = null
 
@@ -1859,8 +1865,16 @@ fun InstallTabScreen(
                             )
 
                             // Hand off correctly signed IPA directly to AFC install pipeline
+                            var lastSignedStage = ""
+                            var lastSignedPct = -1
                             usbBridge.installIpa(signedIpaFile) { p ->
-                                installProgress = p
+                                if (p.stage != lastSignedStage || p.percent != lastSignedPct || !p.isInstalling) {
+                                    lastSignedStage = p.stage
+                                    lastSignedPct = p.percent
+                                    coroutineScope.launch(Dispatchers.Main) {
+                                        installProgress = p
+                                    }
+                                }
                             }
                         } catch (e: Exception) {
                             installProgress = InstallProgress(
@@ -1884,15 +1898,29 @@ fun InstallTabScreen(
                         try {
                             copyProgressText = "Copying IPA to temporary cache..."
                             installProgress = InstallProgress(isInstalling = true, stage = "PREPARING", percent = 0)
+                            var lastPreCopyPct = -1
                             tempFile = copyUriToCache(context, ipaUri) { copied, total ->
                                 val pct = if (total > 0) ((copied * 100) / total).toInt() else 0
-                                val mbCopied = copied / (1024 * 1024)
-                                val mbTotal = total / (1024 * 1024)
-                                copyProgressText = "Caching IPA: $pct% ($mbCopied MB / $mbTotal MB)"
+                                if (pct != lastPreCopyPct) {
+                                    lastPreCopyPct = pct
+                                    val mbCopied = copied / (1024 * 1024)
+                                    val mbTotal = total / (1024 * 1024)
+                                    coroutineScope.launch(Dispatchers.Main) {
+                                        copyProgressText = "Caching IPA: $pct% ($mbCopied MB / $mbTotal MB)"
+                                    }
+                                }
                             }
                             copyProgressText = null
+                            var lastPreStage = ""
+                            var lastPrePct = -1
                             usbBridge.installIpa(tempFile) { p ->
-                                installProgress = p
+                                if (p.stage != lastPreStage || p.percent != lastPrePct || !p.isInstalling) {
+                                    lastPreStage = p.stage
+                                    lastPrePct = p.percent
+                                    coroutineScope.launch(Dispatchers.Main) {
+                                        installProgress = p
+                                    }
+                                }
                             }
                         } catch (e: Exception) {
                             installProgress = InstallProgress(
@@ -3333,8 +3361,10 @@ fun DiagnosticsTabScreen(
 
                     Button(
                         onClick = {
-                            com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.scanUsbReadOnly(context, usbManager) { line ->
-                                usbBridge.addLog(line)
+                            coroutineScope.launch(Dispatchers.IO) {
+                                com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.scanUsbReadOnly(context, usbManager) { line ->
+                                    usbBridge.addLog(line)
+                                }
                             }
                         },
                         modifier = Modifier.weight(1f).testTag("usb_scan_readonly_btn"),
@@ -3353,10 +3383,12 @@ fun DiagnosticsTabScreen(
                 ) {
                     FilledTonalButton(
                         onClick = {
-                            val text = buildDiagnosticReport()
-                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            clipboard.setPrimaryClip(ClipData.newPlainText("Diagnostic Report", text))
-                            Toast.makeText(context, "Copied full diagnostic report (${logs.size} logs)", Toast.LENGTH_SHORT).show()
+                            coroutineScope.launch {
+                                val text = withContext(Dispatchers.IO) { buildDiagnosticReport() }
+                                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                clipboard.setPrimaryClip(ClipData.newPlainText("Diagnostic Report", text))
+                                Toast.makeText(context, "Copied full diagnostic report (${logs.size} logs)", Toast.LENGTH_SHORT).show()
+                            }
                         },
                         modifier = Modifier.weight(1f).testTag("diag_copy_all_button"),
                         shape = RoundedCornerShape(10.dp),
@@ -3369,13 +3401,15 @@ fun DiagnosticsTabScreen(
 
                     FilledTonalButton(
                         onClick = {
-                            val text = buildDiagnosticReport()
-                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_SUBJECT, "iOS Sideload Bridge Diagnostic Report")
-                                putExtra(Intent.EXTRA_TEXT, text)
+                            coroutineScope.launch {
+                                val text = withContext(Dispatchers.IO) { buildDiagnosticReport() }
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_SUBJECT, "iOS Sideload Bridge Diagnostic Report")
+                                    putExtra(Intent.EXTRA_TEXT, text)
+                                }
+                                context.startActivity(Intent.createChooser(shareIntent, "Share Diagnostic Report"))
                             }
-                            context.startActivity(Intent.createChooser(shareIntent, "Share Diagnostic Report"))
                         },
                         modifier = Modifier.weight(1f).testTag("diag_share_button"),
                         shape = RoundedCornerShape(10.dp),
@@ -3542,7 +3576,9 @@ fun SettingsTabScreen(
     val coroutineScope = rememberCoroutineScope()
 
     var showClearDataDialog by remember { mutableStateOf(false) }
-    var verboseLoggingEnabled by remember { mutableStateOf(false) }
+    var verboseLoggingEnabled by remember {
+        mutableStateOf(com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.verboseLoggingEnabled)
+    }
     var advancedDiagnosticsEnabled by remember {
         mutableStateOf(com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.advancedDiagnosticsEnabled)
     }
@@ -4004,8 +4040,12 @@ fun SettingsTabScreen(
                         TextButton(
                             onClick = {
                                 com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.customAnisetteHosts = emptyList()
-                                com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.saveSettings(context)
                                 activeHostList = AnisetteClient.getActiveHosts()
+                                if (selectedHost != null && selectedHost !in activeHostList) {
+                                    selectedHost = null
+                                    com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.selectedAnisetteHost = null
+                                }
+                                com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.saveSettings(context)
                                 editableHostsText = activeHostList.joinToString("\n")
                             },
                             modifier = Modifier.testTag("reset_anisette_hosts_button")
@@ -4033,8 +4073,12 @@ fun SettingsTabScreen(
                                     .distinct()
                                 if (parsed.isNotEmpty()) {
                                     com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.customAnisetteHosts = parsed
-                                    com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.saveSettings(context)
                                     activeHostList = AnisetteClient.getActiveHosts()
+                                    if (selectedHost != null && selectedHost !in activeHostList) {
+                                        selectedHost = null
+                                        com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.selectedAnisetteHost = null
+                                    }
+                                    com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.saveSettings(context)
                                     showEditHostList = false
                                     Toast.makeText(context, "Saved ${parsed.size} Anisette host(s)", Toast.LENGTH_SHORT).show()
                                 }
@@ -4096,7 +4140,10 @@ fun SettingsTabScreen(
                                     testFetchResult = null
                                     val start = System.currentTimeMillis()
                                     try {
-                                        val result = anisetteClient.fetchAnisetteHeaders(preferredServer = selectedHost)
+                                        val result = anisetteClient.fetchAnisetteHeaders(
+                                            preferredServer = selectedHost,
+                                            includeClientInfoDiagnostic = true
+                                        )
                                         testFetchDurationMs = System.currentTimeMillis() - start
                                         testFetchResult = result
                                         // Update status of the winning server
@@ -4412,7 +4459,11 @@ fun SettingsTabScreen(
 
                     Switch(
                         checked = verboseLoggingEnabled,
-                        onCheckedChange = { verboseLoggingEnabled = it },
+                        onCheckedChange = { enabled ->
+                            verboseLoggingEnabled = enabled
+                            com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.verboseLoggingEnabled = enabled
+                            com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.saveSettings(context)
+                        },
                         colors = SwitchDefaults.colors(
                             checkedThumbColor = Color.White,
                             checkedTrackColor = CalmBlue,

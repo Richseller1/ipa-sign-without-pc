@@ -137,7 +137,7 @@ Java_com_aistudio_iossideloadbridge_app_usb_UsbBridge_nativeInstallIpa(
     if (storage_dir) {
         setenv("XDG_CONFIG_HOME", storage_dir, 1);
         setenv("HOME", storage_dir, 1);
-        setenv("USBMUXD_SOCKET_ADDRESS", "127.0.0.1:27015", 1);
+        setenv("USBMUXD_SOCKET_ADDRESS", "127.0.0.1:27015", 0);
     }
 
     jclass cb_class = (*env)->GetObjectClass(env, j_callback);
@@ -286,6 +286,11 @@ Java_com_aistudio_iossideloadbridge_app_usb_UsbBridge_nativeInstallIpa(
                                   (uint32_t)(bytes_read - chunk_pos), &bytes_written);
             if (aerr != AFC_E_SUCCESS) {
                 LOGE("afc_file_write failed: %d", aerr);
+                write_error = 1;
+                break;
+            }
+            if (bytes_written == 0) {
+                LOGE("afc_file_write returned 0 bytes written; aborting to avoid infinite loop");
                 write_error = 1;
                 break;
             }

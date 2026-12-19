@@ -18,6 +18,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 data class LockdownDeviceInfo(
@@ -95,6 +96,7 @@ class UsbBridge(private val context: Context) {
     private var connection: UsbDeviceConnection? = null
     private var openFd: Int = -1
     private var activeDevice: UsbDevice? = null
+    private var lockdownQueryJob: Job? = null
     private var autoPollJob: Job? = null
 
     private val _status = MutableStateFlow(
@@ -118,7 +120,7 @@ class UsbBridge(private val context: Context) {
         val entry = "[$timestamp] $safeMessage"
         Log.i(TAG, safeMessage)
         com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics.appendLog(context, entry)
-        _logs.value = (_logs.value + entry).takeLast(100)
+        _logs.update { (it + entry).takeLast(100) }
     }
 
     fun clearLogs() {
@@ -238,16 +240,20 @@ class UsbBridge(private val context: Context) {
     }
 
     fun queryLockdownDeviceInfo() {
+        lockdownQueryJob?.cancel()
         autoPollJob?.cancel()
-        bridgeScope.launch(Dispatchers.IO) {
+        if (!_status.value.isRunning) return
+        lockdownQueryJob = bridgeScope.launch(Dispatchers.IO) {
             addLog("Attempting lockdown connection via libimobiledevice...")
             // Grace period: allow native usbmuxd daemon to complete USB interface claim and device registration
             delay(1200)
+            if (!_status.value.isRunning || openFd < 0) return@launch
             try {
                 var info = nativeGetLockdownDeviceInfo(context.filesDir.absolutePath)
                 // If initial attempt returns code -3 (usbmuxd daemon still registering client), retry once after a brief pause
                 if (info.errorCode == -3) {
                     delay(1200)
+                    if (!_status.value.isRunning || openFd < 0) return@launch
                     info = nativeGetLockdownDeviceInfo(context.filesDir.absolutePath)
                 }
                 _status.value = _status.value.copy(lockdownInfo = info)
@@ -426,7 +432,11 @@ class UsbBridge(private val context: Context) {
             storageDir = storagePath
         )
 
-        scanAndConnect()
+        if (res == 0) {
+            scanAndConnect()
+        } else {
+            addLog("[USB ERROR] Failed to start embedded usbmuxd daemon (code $res)")
+        }
     }
 
     fun stop() {
@@ -498,6 +508,8 @@ class UsbBridge(private val context: Context) {
     }
 
     private fun closeCurrentDevice() {
+        lockdownQueryJob?.cancel()
+        lockdownQueryJob = null
         autoPollJob?.cancel()
         autoPollJob = null
         if (openFd >= 0) {
@@ -630,6 +642,10 @@ class UsbBridge(private val context: Context) {
                 queryLockdownDeviceInfo()
             } else {
                 addLog("nativeOnDeviceAttached returned error: $res")
+                runCatching { conn.close() }
+                connection = null
+                openFd = -1
+                activeDevice = null
             }
         } catch (t: Throwable) {
             Log.e(TAG, "Error opening USB device: ${t.message}", t)

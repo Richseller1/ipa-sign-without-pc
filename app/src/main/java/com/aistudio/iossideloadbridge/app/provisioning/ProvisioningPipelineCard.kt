@@ -517,6 +517,7 @@ fun ProvisioningPipelineCard(
                         val stages = listOf(
                             "Generate 2048-bit RSA key pair & CSR",
                             "Request Development Certificate (CSR)",
+                            "Register connected device UDID",
                             "Register App ID: $targetBundleId",
                             "Download Team Provisioning Profile",
                             "Store in hardware-backed KeyStore"

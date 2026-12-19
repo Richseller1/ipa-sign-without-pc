@@ -28,6 +28,12 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef USBMUXD_ANDROID
+#include <pthread.h>
+#include <time.h>
+#include <unistd.h>
+static pthread_mutex_t g_device_list_mutex = PTHREAD_MUTEX_INITIALIZER;
+#endif
 
 #include <libusb.h>
 
@@ -110,8 +116,9 @@ static void usb_disconnect(struct usb_device *dev)
 		libusb_cancel_transfer(xfer);
 	} ENDFOREACH
 
-	// Busy-wait until all xfers are closed
-	while(collection_count(&dev->rx_xfers) || collection_count(&dev->tx_xfers)) {
+	// Bounded wait until all xfers are closed (max ~500ms)
+	int disconnect_tries = 0;
+	while((collection_count(&dev->rx_xfers) || collection_count(&dev->tx_xfers)) && disconnect_tries < 500) {
 		struct timeval tv;
 		int res;
 
@@ -121,6 +128,7 @@ static void usb_disconnect(struct usb_device *dev)
 			usbmuxd_log(LL_ERROR, "libusb_handle_events_timeout for usb_disconnect failed: %s", libusb_error_name(res));
 			break;
 		}
+		disconnect_tries++;
 	}
 
 	collection_free(&dev->tx_xfers);
@@ -128,17 +136,40 @@ static void usb_disconnect(struct usb_device *dev)
 	libusb_release_interface(dev->handle, dev->interface);
 	libusb_close(dev->handle);
 	dev->handle = NULL;
+#ifdef USBMUXD_ANDROID
+	pthread_mutex_lock(&g_device_list_mutex);
+#endif
 	collection_remove(&device_list, dev);
+#ifdef USBMUXD_ANDROID
+	pthread_mutex_unlock(&g_device_list_mutex);
+#endif
 	free(dev);
 }
 
 static void reap_dead_devices(void) {
+#ifdef USBMUXD_ANDROID
+	for (;;) {
+		struct usb_device *dead = NULL;
+		pthread_mutex_lock(&g_device_list_mutex);
+		FOREACH(struct usb_device *usbdev, &device_list) {
+			if (!usbdev->alive) {
+				dead = usbdev;
+				break;
+			}
+		} ENDFOREACH
+		pthread_mutex_unlock(&g_device_list_mutex);
+		if (!dead) break;
+		device_remove(dead);
+		usb_disconnect(dead);
+	}
+#else
 	FOREACH(struct usb_device *usbdev, &device_list) {
 		if(!usbdev->alive) {
 			device_remove(usbdev);
 			usb_disconnect(usbdev);
 		}
 	} ENDFOREACH
+#endif
 }
 
 // Callback from write operation
@@ -388,6 +419,10 @@ static int submit_vendor_specific(struct libusb_device_handle *handle, struct mo
 	libusb_fill_control_transfer(ctrl_transfer, handle, buffer, callback, context, context->timeout);
 	
 	ret = libusb_submit_transfer(ctrl_transfer);
+	if (ret != 0) {
+		free(buffer);
+		libusb_free_transfer(ctrl_transfer);
+	}
 	return ret;
 }
 
@@ -861,12 +896,15 @@ int usb_android_wrap_and_add(int fd, uint16_t vendor_id, uint16_t product_id)
 	struct usb_device *usbdev;
 
 	/* De-duplicate: if we already wrapped this fd, don't do it twice. */
+	pthread_mutex_lock(&g_device_list_mutex);
 	FOREACH(struct usb_device *existing, &device_list) {
 		if (existing->origin_fd == fd) {
 			existing->alive = 1;
+			pthread_mutex_unlock(&g_device_list_mutex);
 			return 0;
 		}
 	} ENDFOREACH
+	pthread_mutex_unlock(&g_device_list_mutex);
 
 	if (vendor_id != VID_APPLE) {
 		usbmuxd_log(LL_WARNING, "usb_android_wrap_and_add: vendor id %04x is not Apple's, refusing", vendor_id);
@@ -918,7 +956,9 @@ int usb_android_wrap_and_add(int fd, uint16_t vendor_id, uint16_t product_id)
 
 	collection_init(&usbdev->tx_xfers);
 	collection_init(&usbdev->rx_xfers);
+	pthread_mutex_lock(&g_device_list_mutex);
 	collection_add(&device_list, usbdev);
+	pthread_mutex_unlock(&g_device_list_mutex);
 
 	usbmuxd_log(LL_INFO, "Android: wrapped fd %d as device %d-%d (v/p %04x:%04x)", fd, usbdev->bus, usbdev->address, devdesc.idVendor, devdesc.idProduct);
 
@@ -938,7 +978,14 @@ int usb_android_wrap_and_add(int fd, uint16_t vendor_id, uint16_t product_id)
 
 	if (submit_vendor_specific(handle, context, get_mode_cb) != 0) {
 		usbmuxd_log(LL_WARNING, "Could not request current mode from wrapped device %d-%d", usbdev->bus, usbdev->address);
-		usbdev->alive = 0;
+		free(context);
+		pthread_mutex_lock(&g_device_list_mutex);
+		collection_remove(&device_list, usbdev);
+		pthread_mutex_unlock(&g_device_list_mutex);
+		collection_free(&usbdev->tx_xfers);
+		collection_free(&usbdev->rx_xfers);
+		libusb_close(handle);
+		free(usbdev);
 		return -1;
 	}
 	return 0;
@@ -946,18 +993,43 @@ int usb_android_wrap_and_add(int fd, uint16_t vendor_id, uint16_t product_id)
 
 /* Called when Kotlin receives ACTION_USB_DEVICE_DETACHED (or the
  * UsbDeviceConnection otherwise dies) for a device previously passed to
- * usb_android_wrap_and_add(). NOT tested. */
+ * usb_android_wrap_and_add(). Marks the device dead so reap_dead_devices()
+ * on the daemon thread safely tears down libusb handles without racing. */
 void usb_android_device_gone(int fd)
 {
+	int found = 0;
+	pthread_mutex_lock(&g_device_list_mutex);
 	FOREACH(struct usb_device *usbdev, &device_list) {
 		if (usbdev->origin_fd == fd) {
-			usbmuxd_log(LL_NOTICE, "Android: device on fd %d went away", fd);
+			usbmuxd_log(LL_NOTICE, "Android: device on fd %d went away (marking for reap)", fd);
 			usbdev->alive = 0;
-			device_remove(usbdev);
-			return;
+			found = 1;
+			break;
 		}
 	} ENDFOREACH
-	usbmuxd_log(LL_DEBUG, "usb_android_device_gone: fd %d not found (already removed?)", fd);
+	pthread_mutex_unlock(&g_device_list_mutex);
+
+	if (!found) {
+		usbmuxd_log(LL_DEBUG, "usb_android_device_gone: fd %d not found (already removed?)", fd);
+		return;
+	}
+
+	/* Wait briefly (up to ~800ms) for embedded_main_loop's reap_dead_devices()
+	 * to finish usb_disconnect() before Kotlin closes the underlying fd. */
+	for (int i = 0; i < 40; i++) {
+		int still_present = 0;
+		pthread_mutex_lock(&g_device_list_mutex);
+		FOREACH(struct usb_device *usbdev, &device_list) {
+			if (usbdev->origin_fd == fd) {
+				still_present = 1;
+				break;
+			}
+		} ENDFOREACH
+		pthread_mutex_unlock(&g_device_list_mutex);
+		if (!still_present) break;
+		struct timespec req = { 0, 20 * 1000 * 1000L };
+		nanosleep(&req, NULL);
+	}
 }
 /* --- ANDROID PATCH END --- */
 

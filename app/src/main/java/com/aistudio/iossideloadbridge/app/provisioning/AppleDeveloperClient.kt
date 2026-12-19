@@ -1,21 +1,21 @@
 package com.aistudio.iossideloadbridge.app.provisioning
 
 import android.util.Log
+import com.aistudio.iossideloadbridge.app.anisette.AnisetteClient
 import com.aistudio.iossideloadbridge.app.anisette.AnisetteHeaders
 import com.aistudio.iossideloadbridge.app.auth.AppleAuthSession
 import com.aistudio.iossideloadbridge.app.auth.ApplePlist
+import com.aistudio.iossideloadbridge.app.auth.AppleResponseHelper
 import com.aistudio.iossideloadbridge.app.auth.AppleTrustHelper
 import com.aistudio.iossideloadbridge.app.auth.DryRunInspection
 import com.aistudio.iossideloadbridge.app.diagnostics.AppDiagnostics
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import java.io.IOException
 import java.util.UUID
-import java.util.concurrent.TimeUnit
 import java.util.Base64 as JavaBase64
 
 data class DeveloperTeam(
@@ -86,13 +86,23 @@ class AppleDeveloperClient(
         const val BASE_SERVICES_URL = "https://developerservices2.apple.com/services/QH65B2/"
         const val CLIENT_ID = "XABBG36SBA"
         const val PROTOCOL_VERSION = "QH65B2"
-        private val PLIST_MEDIA_TYPE = "text/x-xml-plist; charset=utf-8".toMediaType()
 
         private fun base64Encode(bytes: ByteArray): String {
             return try {
                 JavaBase64.getEncoder().encodeToString(bytes)
             } catch (_: Throwable) {
                 android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
+            }
+        }
+
+        private fun base64Decode(str: String): ByteArray {
+            val cleaned = str.replace("\\s+".toRegex(), "")
+            return try {
+                JavaBase64.getDecoder().decode(cleaned)
+            } catch (_: NoClassDefFoundError) {
+                android.util.Base64.decode(cleaned, android.util.Base64.DEFAULT)
+            } catch (_: LinkageError) {
+                android.util.Base64.decode(cleaned, android.util.Base64.DEFAULT)
             }
         }
     }
@@ -192,12 +202,12 @@ class AppleDeveloperClient(
             val rawContent = certDict["certContent"] ?: certRequest["certContent"]
             val certBytes: ByteArray = when (rawContent) {
                 is ByteArray -> rawContent
-                is String -> try {
-                    JavaBase64.getDecoder().decode(rawContent.trim())
-                } catch (_: Exception) {
-                    rawContent.toByteArray(Charsets.UTF_8)
-                }
+                is String -> base64Decode(rawContent)
                 else -> ByteArray(0)
+            }
+
+            if (certBytes.isEmpty()) {
+                return@withContext Result.failure(IOException("Received empty certContent from Apple Developer services"))
             }
 
             val certPem = CsrGenerator.toPem("CERTIFICATE", certBytes)
@@ -214,6 +224,75 @@ class AppleDeveloperClient(
             )
         } catch (e: Exception) {
             Log.e(TAG, "Failed to request certificate: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Lists existing iOS Development certificates on this developer team.
+     * Used only when inspecting certificates (e.g., after error 7460/3250). Never auto-revokes.
+     */
+    suspend fun listDevelopmentCertificates(
+        session: AppleAuthSession,
+        team: DeveloperTeam,
+        anisette: AnisetteHeaders
+    ): Result<List<DeveloperCertificate>> = withContext(Dispatchers.IO) {
+        try {
+            val responseDict = executeAction(
+                actionPath = "ios/listAllDevelopmentCerts.action",
+                parameters = emptyMap(),
+                session = session,
+                team = team,
+                anisette = anisette
+            )
+            @Suppress("UNCHECKED_CAST")
+            val certsList = responseDict["certificates"] as? List<Map<String, Any?>> ?: emptyList()
+            val certs = certsList.mapNotNull { item ->
+                val serial = item["serialNumber"]?.toString()?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                val certId = item["certificateId"]?.toString() ?: serial
+                val name = item["name"]?.toString() ?: "Apple Development Certificate"
+                val raw = item["certContent"]
+                val der = when (raw) {
+                    is ByteArray -> raw
+                    is String -> try { base64Decode(raw) } catch (_: Exception) { ByteArray(0) }
+                    else -> ByteArray(0)
+                }
+                DeveloperCertificate(
+                    certificateId = certId,
+                    name = name,
+                    serialNumber = serial,
+                    certDer = der,
+                    certPem = if (der.isNotEmpty()) CsrGenerator.toPem("CERTIFICATE", der) else ""
+                )
+            }
+            Result.success(certs)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to list development certificates: ${e.message}", e)
+            Result.failure(e)
+        }
+    }
+
+    /**
+     * Revokes a specific development certificate by serial number.
+     * Must ONLY be called after explicit user confirmation.
+     */
+    suspend fun revokeDevelopmentCertificate(
+        session: AppleAuthSession,
+        team: DeveloperTeam,
+        serialNumber: String,
+        anisette: AnisetteHeaders
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            executeAction(
+                actionPath = "ios/revokeDevelopmentCert.action",
+                parameters = mapOf("serialNumber" to serialNumber),
+                session = session,
+                team = team,
+                anisette = anisette
+            )
+            Result.success(Unit)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to revoke certificate: ${e.message}", e)
             Result.failure(e)
         }
     }
@@ -438,11 +517,7 @@ class AppleDeveloperClient(
             val rawData = profileDict["encodedProfile"]
             val profileBytes: ByteArray = when (rawData) {
                 is ByteArray -> rawData
-                is String -> try {
-                    JavaBase64.getDecoder().decode(rawData.trim())
-                } catch (_: Exception) {
-                    rawData.toByteArray(Charsets.UTF_8)
-                }
+                is String -> base64Decode(rawData)
                 else -> ByteArray(0)
             }
 
@@ -516,9 +591,7 @@ class AppleDeveloperClient(
                     udid = deviceUdid,
                     anisette = anisette
                 )
-                if (devResult.isFailure) {
-                    Log.w(TAG, "Device registration warning: ${devResult.exceptionOrNull()?.message}")
-                }
+                devResult.getOrThrow()
             }
 
             // Stage 4: Register App ID
@@ -642,6 +715,9 @@ class AppleDeveloperClient(
 
         val request = Request.Builder()
             .url(url)
+            .apply {
+                anisette.toHeaderMap().forEach { (k, v) -> header(k, v) }
+            }
             .header("Content-Type", "text/x-xml-plist")
             .header("Accept", "text/x-xml-plist")
             .header("User-Agent", "Xcode")
@@ -650,11 +726,9 @@ class AppleDeveloperClient(
             .header("X-Xcode-Version", "11.2 (11B41)")
             .header("X-Apple-I-Identity-Id", identityId)
             .header("X-Apple-GS-Token", xcodeToken)
-            .header("X-MMe-Client-Info", anisette.clientInfo)
-            .apply {
-                anisette.toHeaderMap().forEach { (k, v) -> header(k, v) }
-            }
-            .post(xmlPayload.toRequestBody(PLIST_MEDIA_TYPE))
+            .header("X-MMe-Client-Info", anisette.clientInfo.ifEmpty { AnisetteClient.DEFAULT_CLIENT_INFO })
+            // Pass null MediaType so OkHttp does not append "; charset=utf-8" to Content-Type
+            .post(xmlPayload.toByteArray(Charsets.UTF_8).toRequestBody(null))
             .build()
 
         httpClient.newCall(request).execute().use { response ->
@@ -663,8 +737,29 @@ class AppleDeveloperClient(
                 throw IOException("Apple Developer service returned HTTP ${response.code} ${response.message}")
             }
 
-            val parsed = ApplePlist.fromXml(responseBody)
-            val devStatus = com.aistudio.iossideloadbridge.app.auth.AppleResponseHelper.parseStatus(parsed, response.code)
+            val trimmed = responseBody.trimStart()
+            val looksLikePlist = trimmed.contains("<plist", ignoreCase = true) ||
+                trimmed.contains("<dict", ignoreCase = true)
+            val parsed: Map<String, Any?> = if (looksLikePlist) {
+                try {
+                    ApplePlist.fromXml(responseBody)
+                } catch (_: Throwable) {
+                    emptyMap()
+                }
+            } else {
+                emptyMap()
+            }
+            val isNonPlist = !looksLikePlist || parsed.isEmpty()
+            val devStatus = AppleResponseHelper.parseStatus(parsed, response.code)
+
+            if (isNonPlist) {
+                val first80 = AppDiagnostics.redactSecrets(
+                    responseBody.replace(Regex("\\s+"), " ").trim().take(80)
+                )
+                AppDiagnostics.logAuthTrace("[$actionPath] non-plist response: HTTP ${response.code}, first80=\"$first80\"")
+                val classified = AppleResponseHelper.classifyError(actionPath, devStatus, isNonPlist = true)
+                throw AppleDeveloperException(response.code, classified.plainEnglishMessage, responseBody)
+            }
 
             if (!devStatus.isSuccess) {
                 val resultCode = devStatus.errorCode ?: -1
@@ -680,7 +775,7 @@ class AppleDeveloperClient(
     private fun getDeveloperErrorMessage(resultCode: Int): String {
         return when (resultCode) {
             1100 -> "Your session has expired. Please sign out and sign in again to refresh your tokens."
-            3250, 3251, 3252 -> "You already have a current iOS Development certificate on this account, or the CSR was rejected. Free Apple accounts are limited to 1-2 active development certificates. You can revoke older certificates in Xcode / Apple Developer portal."
+            3250, 3251, 3252, 7460 -> "You already have the maximum number of active iOS Development certificates on this account, or the CSR was rejected. Revoke an unused certificate (with explicit confirmation) or in Xcode / Apple Developer portal."
             9120 -> "Maximum App ID limit reached. Free Apple IDs are limited to 3 active App IDs at a time. Please wait 7 days for older App IDs to expire, or remove one in Xcode."
             9401 -> "The requested bundle identifier is already registered or unavailable."
             9412 -> "Invalid bundle identifier format."
